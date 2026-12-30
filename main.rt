@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: MIT
+#![dialect(Rust)]
+use std::io::{self, Read, Write};
+
+fn emit(out: &mut Vec<u8>, word: u32) {
+    out.extend_from_slice(&word.to_le_bytes());
+}
+
+// Little-endian u32 stream. Each record starts with mode and two word
+// counts. Buffer output so a bad record cannot return a partial batch.
+fn evaluate(data: &[u32], out: &mut Vec<u8>) -> bool {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        if data.len() - pos < 3 { return false; }
+        let op = data[pos];
+        let n = data[pos + 1] as usize;
+        let m = data[pos + 2] as usize;
+        pos += 3;
+        if n + m > data.len() - pos { return false; }
+        let a = &data[pos..pos + n];
+        let b = &data[pos + n..pos + n + m];
+        pos += n + m;
+        if n > 4096 || m > 4096 { return false; }
+        else if op == 0 {
+            emit(out, subsequence::length(a, b));
+        } else if op == 1 {
+            let path = subsequence::sequence(a, b);
+            emit(out, path.len() as u32);
+            for &c in &path { emit(out, c); }
+        } else { return false; }
+    }
+    true
+}
+
+fn main() {
+    let mut bytes = Vec::new();
+    io::stdin().take(16777217u64).read_to_end(&mut bytes).unwrap();
+    if bytes.len() > 16777216 || bytes.len() % 4 != 0 { std::process::exit(2); }
+    let mut data = Vec::with_capacity(bytes.len() / 4);
+    for x in bytes.chunks_exact(4) {
+        data.push(u32::from_le_bytes([x[0], x[1], x[2], x[3]]));
+    }
+    let mut out = Vec::new();
+    if !evaluate(&data, &mut out) { std::process::exit(2); }
+    io::stdout().write_all(&out).unwrap();
+}
+
+mod cell {
+    #![dialect(Rattle)]
+
+    // One cell of the LCS recurrence. The upper guard makes the function
+    // total even on arbitrary machine words. Rows here never exceed 4096.
+    #[total]
+    pub fn value(diagonal: u32, up: u32, left: u32, same: bool) -> u32
+        ensures { same ≡ true → diagonal < 4294967295 → result ≡ diagonal + 1 }
+        ensures { same ≡ true → diagonal ≡ 4294967295 → result ≡ diagonal }
+        ensures { same ≡ false → up < left → result ≡ left }
+        ensures { same ≡ false → left ≤ up → result ≡ up }
+    {
+        if same {
+            if diagonal < 4294967295 { diagonal + 1 } else { diagonal }
+        } else if up < left { left } else { up }
+    }
+
+    // Prefer up, then left, even if a diagonal match would also work.
+    #[total]
+    pub fn direction(current: u32, up: u32, left: u32) -> u8
+        ensures { current ≡ up → result ≡ 0 }
+        ensures { ¬ (current ≡ up) → current ≡ left → result ≡ 1 }
+        ensures { ¬ (current ≡ up) → ¬ (current ≡ left) → result ≡ 2 }
+    {
+        if current == up { 0 } else if current == left { 1 } else { 2 }
+    }
+}
+
+mod subsequence {
+    #![dialect(Rust)]
+    use crate::cell;
+
+    // Update the rolling row in place. Keep the previous diagonal in a register.
+    // Only reconstruction needs the additional one-byte direction per cell.
+    fn fill(a: &[u32], b: &[u32], trace: bool, steps: &mut Vec<u8>) -> u32 {
+        let width = b.len();
+        let mut row = vec![0u32; width + 1];
+        for &x in a {
+            let mut diagonal = 0u32;
+            let mut left = 0u32;
+            let mut j = 0usize;
+            while j < width {
+                let up = row[j + 1];
+                let next = cell::value(diagonal, up, left, x == b[j]);
+                if trace {
+                    steps.push(cell::direction(next, up, left));
+                }
+                row[j + 1] = next;
+                diagonal = up;
+                left = next;
+                j += 1;
+            }
+        }
+        row[width]
+    }
+
+    pub fn length(a: &[u32], b: &[u32]) -> u32 {
+        let mut scratch = Vec::new();
+        if a.len() < b.len() {
+            fill(b, a, false, &mut scratch)
+        } else {
+            fill(a, b, false, &mut scratch)
+        }
+    }
+
+    pub fn sequence(a: &[u32], b: &[u32]) -> Vec<u32> {
+        let mut steps = Vec::with_capacity(a.len() * b.len());
+        let len = fill(a, b, true, &mut steps);
+        let mut result = Vec::with_capacity(len as usize);
+        let mut i = a.len();
+        let mut j = b.len();
+        while i > 0 && j > 0 {
+            let dir = steps[(i - 1) * b.len() + j - 1];
+            if dir == 0 {
+                i -= 1;
+            } else if dir == 1 {
+                j -= 1;
+            } else {
+                i -= 1;
+                j -= 1;
+                result.push(a[i]);
+            }
+        }
+        result.reverse();
+        result
+    }
+}
+
